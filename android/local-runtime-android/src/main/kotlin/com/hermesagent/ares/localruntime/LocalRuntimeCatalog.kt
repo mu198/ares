@@ -233,9 +233,81 @@ object LocalRuntimeCatalog {
         draftExpectedSha256 = "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
     )
 
+    /**
+     * Liquid AI's official GGUF. 64K window: 3.23 GiB peak measured on an x86 host; 18 of 20
+     * tool prompts produced a valid call, the others only described it.
+     */
+    val LFM3_1_7B_Q4_K_M = PinnedLocalModel(
+        id = "lfm3-1.7b-q4-k-m",
+        displayName = "LFM3 1.7B (Q4_K_M)",
+        filename = "LFM3-1.7B-Q4_K_M.gguf",
+        repository = "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF",
+        revision = "cd0c74c575b5c416f3011b5b4c298077f26ca8c2",
+        downloadUrl = "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-Q4_K_M.gguf",
+        expectedBytes = 1_099_627_808L,
+        expectedSha256 = "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4",
+        license = "LFM Open License v1.0",
+        fp16KvBytesAt4096 = 92_700_000L,
+        estimatedMinRuntimeRamBytes = 3_470_000_000L,
+        capabilityLabel = "Tools enabled",
+        description = "Liquid AI's small multilingual model, German included. 1.02 GiB verified download, 64K context and tools; it sometimes describes a tool call instead of making it. LFM Open License: commercial use only below 10 million USD annual revenue.",
+        minimumTotalRamBytes = 5_500_000_000L,
+        ramRequirementLabel = "6 GB+",
+        recommendedRamLabel = "8 GB recommended",
+        supportsTools = true,
+        maxContextLength = 65_536,
+    )
+
+    /**
+     * Mistral's official GGUF. It calls tools correctly, but the 64K window Hermes requires for tools
+     * needs 10 GiB on an x86 host, so the phone runs it as basic chat (3.9 GiB peak at 4096).
+     */
+    val MINISTRAL3_3B_Q4_K_M = PinnedLocalModel(
+        id = "ministral-3-3b-instruct-2512-q4-k-m",
+        displayName = "Ministral 3 3B Instruct (Q4_K_M)",
+        filename = "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+        repository = "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF",
+        revision = "eb599d408350ea2bb60452cb86be7c7b2fc28227",
+        downloadUrl = "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF/resolve/eb599d408350ea2bb60452cb86be7c7b2fc28227/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+        expectedBytes = 2_147_023_008L,
+        expectedSha256 = "9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8",
+        license = "Apache-2.0",
+        fp16KvBytesAt4096 = 436_207_616L,
+        estimatedMinRuntimeRamBytes = 4_190_000_000L,
+        description = "Mistral's official 3B model with German support. 2.00 GiB verified download, 2–4K context, chat only: the 64K window tools need would take about 10 GB of RAM.",
+        minimumTotalRamBytes = 7_000_000_000L,
+        ramRequirementLabel = "8 GB+",
+        recommendedRamLabel = "12 GB recommended",
+    )
+
+    /**
+     * Calls tools correctly, but with the 64K window Hermes requires for tools it thrashed under a
+     * 4.2 GB memory limit (6.0 GiB peak without one), so the phone runs it as basic chat.
+     */
+    val QWEN3_5_4B_Q4_K_M = PinnedLocalModel(
+        id = "qwen3.5-4b-q4-k-m",
+        displayName = "Qwen3.5 4B (Q4_K_M)",
+        filename = "Qwen3.5-4B-Q4_K_M.gguf",
+        repository = "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF",
+        revision = "e87f176479d0855a907a41277aca2f8ee7a09523",
+        downloadUrl = "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+        expectedBytes = 2_740_937_888L,
+        expectedSha256 = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+        license = "Apache-2.0",
+        fp16KvBytesAt4096 = 134_217_728L,
+        estimatedMinRuntimeRamBytes = 4_420_000_000L,
+        description = "Qwen's 4B model without thinking. 2.55 GiB verified download, 2–4K context, chat only: the 64K window tools need would take about 6 GB of RAM.",
+        minimumTotalRamBytes = 7_000_000_000L,
+        ramRequirementLabel = "8 GB+",
+        recommendedRamLabel = "12 GB recommended",
+    )
+
     val MODELS: List<PinnedLocalModel> = listOf(
         QWEN3_0_6B_Q8_0,
         GEMMA4_E2B_QAT_MTP,
+        LFM3_1_7B_Q4_K_M,
+        MINISTRAL3_3B_Q4_K_M,
+        QWEN3_5_4B_Q4_K_M,
         QWEN4_35B_A3B_TARKH_96E,
         MINICPM5_15B_A2_5B_Q4_K_M,
         INKLING2_MINI_DONDON_Q2_K_XXS,

@@ -34,7 +34,10 @@ class LocalRuntimeSecurityAndCatalogTest {
         val mini = LocalRuntimeCatalog.MINICPM5_15B_A2_5B_Q4_K_M
         val inkling = LocalRuntimeCatalog.INKLING2_MINI_DONDON_Q2_K_XXS
         val gemma = LocalRuntimeCatalog.GEMMA4_E2B_QAT_MTP
-        assertEquals(listOf(basic, gemma, qwen4, mini, inkling), LocalRuntimeCatalog.MODELS)
+        assertEquals(listOf(
+            basic, gemma, LocalRuntimeCatalog.LFM3_1_7B_Q4_K_M, LocalRuntimeCatalog.MINISTRAL3_3B_Q4_K_M,
+            LocalRuntimeCatalog.QWEN3_5_4B_Q4_K_M, qwen4, mini, inkling,
+        ), LocalRuntimeCatalog.MODELS)
         assertEquals(basic, LocalRuntimeCatalog.modelById(null))
         assertEquals(qwen4, LocalRuntimeCatalog.modelById(qwen4.id))
         assertFalse(basic.supportsTools)
@@ -87,6 +90,40 @@ class LocalRuntimeSecurityAndCatalogTest {
         assertTrue(gemma.downloadUrl.contains(gemma.revision))
         assertTrue(gemma.draftDownloadUrl!!.contains(gemma.revision))
         assertEquals(2, gemma.downloadTargets().size)
+    }
+
+    @Test
+    fun catalogPinsSmallMultilingualModelsWithinPhoneMemory() {
+        LocalRuntimeCatalog.LFM3_1_7B_Q4_K_M.let {
+            assertEquals(it, LocalRuntimeCatalog.modelById("lfm3-1.7b-q4-k-m"))
+            assertEquals(1_099_627_808L, it.expectedBytes)
+            assertEquals("3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4", it.expectedSha256)
+            assertEquals("LFM Open License v1.0", it.license)
+            assertTrue(it.downloadUrl.contains(it.revision) && it.downloadUrl.endsWith(it.filename))
+            assertFalse(it.hasDraftModel)
+            assertEquals(true, it.supportsTools)
+            assertEquals(65_536, LocalRuntimeCatalog.recommendedContextLength(it, 11_300_000_000L, 5_200_000_000L))
+        }
+        LocalRuntimeCatalog.MINISTRAL3_3B_Q4_K_M.let {
+            assertEquals(it, LocalRuntimeCatalog.modelById("ministral-3-3b-instruct-2512-q4-k-m"))
+            assertEquals(2_147_023_008L, it.expectedBytes)
+            assertEquals("9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8", it.expectedSha256)
+            assertEquals("Apache-2.0", it.license)
+            assertTrue(it.downloadUrl.contains(it.revision) && it.downloadUrl.endsWith(it.filename))
+            assertFalse(it.hasDraftModel)
+            assertEquals(false, it.supportsTools)
+            assertEquals(4096, LocalRuntimeCatalog.recommendedContextLength(it, 11_300_000_000L, 5_200_000_000L))
+        }
+        LocalRuntimeCatalog.QWEN3_5_4B_Q4_K_M.let {
+            assertEquals(it, LocalRuntimeCatalog.modelById("qwen3.5-4b-q4-k-m"))
+            assertEquals(2_740_937_888L, it.expectedBytes)
+            assertEquals("00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4", it.expectedSha256)
+            assertEquals("Apache-2.0", it.license)
+            assertTrue(it.downloadUrl.contains(it.revision) && it.downloadUrl.endsWith(it.filename))
+            assertFalse(it.hasDraftModel)
+            assertEquals(false, it.supportsTools)
+            assertEquals(4096, LocalRuntimeCatalog.recommendedContextLength(it, 11_300_000_000L, 5_200_000_000L))
+        }
     }
 
     @Test

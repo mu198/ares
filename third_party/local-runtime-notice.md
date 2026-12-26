@@ -110,6 +110,24 @@ only after explicit user confirmation.
   - Size: `862,445,472` bytes
   - SHA-256: `13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e`
   - Licence: Apache-2.0 (`third_party/licenses/Apache-2.0.txt`)
+- **LFM3-1.7B-Q4_K_M.gguf**
+  - Repository: `https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF`
+  - Revision: `cd0c74c575b5c416f3011b5b4c298077f26ca8c2`
+  - SHA-256: `3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4` (1,099,627,808 bytes)
+  - License: LFM Open License v1.0 (commercial use only below 10 million USD annual revenue)
+
+- **Ministral-3-3B-Instruct-2512-Q4_K_M.gguf**
+  - Repository: `https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF`
+  - Revision: `eb599d408350ea2bb60452cb86be7c7b2fc28227`
+  - SHA-256: `9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8` (2,147,023,008 bytes)
+  - License: Apache-2.0
+
+- **Qwen3.5-4B-Q4_K_M.gguf**
+  - Repository: `https://huggingface.co/unsloth/Qwen3.5-4B-GGUF`
+  - Revision: `e87f176479d0855a907a41277aca2f8ee7a09523`
+  - SHA-256: `00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4` (2,740,937,888 bytes)
+  - License: Apache-2.0
+
 - **Inkling-2-Mini-dondon-Q2_K_XXS.gguf**
   - Repository: `https://huggingface.co/kaitchup/Inkling-2-Mini-dondon-GGUF`
   - Pinned revision: `3979ca364825c630e076fffd7593e363960b4f3f`
