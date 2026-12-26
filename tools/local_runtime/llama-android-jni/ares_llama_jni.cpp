@@ -11,6 +11,7 @@
 
 #include <android/log.h>
 #include <jni.h>
+#include <sys/auxv.h>
 
 #include <algorithm>
 #include <atomic>
@@ -460,6 +461,17 @@ EngineState & engine() {
     return instance;
 }
 
+// This build uses dotprod, fp16 and i8mm instructions throughout the CPU backend.
+bool cpu_supported() {
+#if defined(ARES_REQUIRE_ARM_DOTPROD_I8MM)
+    constexpr unsigned long kFpHp = 1ul << 9, kAsimdHp = 1ul << 10, kAsimdDp = 1ul << 20, kI8mm = 1ul << 13;
+    const unsigned long need = kFpHp | kAsimdHp | kAsimdDp;
+    return (getauxval(AT_HWCAP) & need) == need && (getauxval(AT_HWCAP2) & kI8mm) != 0;
+#else
+    return true;
+#endif
+}
+
 std::string json_error(const std::string & code, const std::string & message) {
     common_json obj = common_json::object();
     obj["ok"] = false;
@@ -474,6 +486,10 @@ extern "C" {
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_hermesagent_ares_localprobe_LlamaNative_nativeInit(JNIEnv * env, jclass /*clazz*/) {
+    if (!cpu_supported()) {
+        return string_to_jbytes(env, json_error("cpu_unsupported",
+            "This build needs a processor with dotprod, fp16 and i8mm."));
+    }
     auto & st = engine();
     std::lock_guard<std::mutex> lk(st.lifecycle_mu);
     st.ensure_backend_locked();
@@ -493,6 +509,10 @@ Java_com_hermesagent_ares_localprobe_LlamaNative_nativeLoadModel(
     jint n_batch,
     jint n_threads
 ) {
+    if (!cpu_supported()) {
+        return string_to_jbytes(env, json_error("cpu_unsupported",
+            "This build needs a processor with dotprod, fp16 and i8mm."));
+    }
     const std::string path = jbytes_to_string(env, j_model_path);
     const std::string draft_path = jbytes_to_string(env, j_draft_model_path);
     if (path.empty()) {

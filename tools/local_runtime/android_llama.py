@@ -141,6 +141,7 @@ def build_cmake_args(
     abi: str = DEFAULT_ABI,
     min_api: int = DEFAULT_MIN_API,
     stl: str = DEFAULT_STL,
+    arm_arch: str = "",
 ) -> list[str]:
     """Build deterministic CMake configure arguments for Android ARM64 NEON 16KB-aligned JNI."""
     toolchain = ndk_root / "build/cmake/android.toolchain.cmake"
@@ -163,6 +164,7 @@ def build_cmake_args(
         "-DGGML_NATIVE=OFF",
         "-DGGML_LLAMAFILE=OFF",
         "-DGGML_CPU_KLEIDIAI=OFF",
+        *([f"-DGGML_CPU_ARM_ARCH={arm_arch}"] if arm_arch else []),
         "-DGGML_VULKAN=OFF",
         "-DGGML_METAL=OFF",
         "-DGGML_CUDA=OFF",
@@ -271,6 +273,7 @@ def build_jni_library(
         llama_src_dir=llama_src_dir,
         ndk_root=ndk_root,
         ninja_bin=ninja_bin,
+        arm_arch=str(lock["android_build"].get("arm_arch", "")),
     )
 
     build_dir.mkdir(parents=True, exist_ok=True)

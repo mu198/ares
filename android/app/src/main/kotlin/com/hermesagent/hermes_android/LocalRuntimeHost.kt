@@ -182,7 +182,11 @@ internal object LocalRuntimeHost {
                             ),
                         )
                     }
-                    "unloadLocalModel", "loadLocalModel" -> {
+                    "setToolProfile" -> result.success(
+                        clazz.getMethod("setToolProfile", String::class.java)
+                            .invoke(bridge, call.argument<String>("profile")),
+                    )
+                    "unloadLocalModel", "loadLocalModel", "getDiagnostics" -> {
                         val cb: (Map<String, Any?>) -> Unit = { payload -> result.success(payload) }
                         clazz.getMethod(call.method, Function1::class.java).invoke(bridge, cb)
                     }

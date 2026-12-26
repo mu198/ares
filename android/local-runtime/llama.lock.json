@@ -44,6 +44,7 @@
     "stl": "c++_static",
     "page_size_bytes": 16384,
     "cpu_backend": "NEON",
+    "arm_arch": "armv8.2-a+dotprod+fp16+i8mm",
     "gpu_backend": "none",
     "max_parallel_jobs": 4
   }

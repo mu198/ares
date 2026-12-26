@@ -53,3 +53,8 @@ target_link_options(ares_llama PRIVATE
     "-Wl,-z,common-page-size=16384"
     "-Wl,--gc-sections"
 )
+
+# A raised CPU baseline must fail with a clear message on older phones, not with SIGILL.
+if(GGML_CPU_ARM_ARCH MATCHES "i8mm")
+    target_compile_definitions(ares_llama PRIVATE ARES_REQUIRE_ARM_DOTPROD_I8MM=1)
+endif()

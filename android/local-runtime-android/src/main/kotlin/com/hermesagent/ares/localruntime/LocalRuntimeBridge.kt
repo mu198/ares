@@ -3,7 +3,6 @@ package com.hermesagent.ares.localruntime
 import android.Manifest
 import android.app.Activity
 import android.app.Application
-import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -198,6 +197,14 @@ class LocalRuntimeBridge(context: Context) {
                 runtimeErrorCode = "worker_disconnected"
                 runtimeErrorMessage = "Local Hermes worker stopped unexpectedly."
                 emitStatus()
+                // Android records the reason shortly after the process is gone.
+                mainHandler.postDelayed({
+                    val reason = processExits().firstOrNull { it["process"].toString().endsWith(WORKER_PROCESS_SUFFIX) }
+                    if (reason != null && runtimeErrorCode == "worker_disconnected") {
+                        runtimeErrorMessage = "Local Hermes worker stopped unexpectedly: ${reason["reason"]}."
+                        emitStatus()
+                    }
+                }, 1_000L)
             }
         }
     }
@@ -350,6 +357,69 @@ class LocalRuntimeBridge(context: Context) {
         )
     }
 
+    private fun toolProfile(): String =
+        selectionPrefs.getString(PREF_TOOL_PROFILE, null)?.takeIf { it in TOOL_PROFILES } ?: TOOL_PROFILES.first()
+
+    /** Tool list size for the on-device model; takes effect on the next runtime start. */
+    fun setToolProfile(profile: String?): Map<String, Any?> {
+        if (profile !in TOOL_PROFILES) return mapOf("ok" to false, "errorCode" to "unknown_profile")
+        selectionPrefs.edit().putString(PREF_TOOL_PROFILE, profile).apply()
+        return mapOf("ok" to true, "toolProfile" to toolProfile(), "restartNeeded" to (runtimeState == "running"))
+    }
+
+    /** Non-secret: last reply's speeds, memory and why Android last ended one of the app's processes. */
+    fun getDiagnostics(callback: (Map<String, Any?>) -> Unit) {
+        controlExecutor.execute {
+            val messenger = synchronized(serviceLock) { serviceMessenger }
+            val worker = if (messenger == null) "{}" else runCatching {
+                sendWorkerRpc(messenger, LocalRuntimeService.MSG_STATUS, Bundle(), timeoutSeconds = 5L).toString()
+            }.getOrDefault("{}")
+            postCallback(
+                callback,
+                mapOf("ok" to true, "toolProfile" to toolProfile(), "worker" to worker, "exits" to processExits()),
+            )
+        }
+    }
+
+    private fun processExits(): List<Map<String, Any?>> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+        val am = appContext.getSystemService(android.app.ActivityManager::class.java) ?: return emptyList()
+        return runCatching {
+            am.getHistoricalProcessExitReasons(appContext.packageName, 0, 6).map {
+                mapOf(
+                    "process" to it.processName,
+                    "reason" to exitReasonName(it.reason),
+                    "status" to it.status,
+                    "importance" to it.importance,
+                    "description" to (it.description ?: ""),
+                    "pssKb" to it.pss,
+                    "rssKb" to it.rss,
+                    "timestamp" to it.timestamp,
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun exitReasonName(reason: Int): String = when (reason) {
+        1 -> "exit_self"
+        2 -> "signaled"
+        3 -> "low_memory"
+        4 -> "crash"
+        5 -> "crash_native"
+        6 -> "anr"
+        7 -> "initialization_failure"
+        8 -> "permission_change"
+        9 -> "excessive_resource_usage"
+        10 -> "user_requested"
+        11 -> "user_stopped"
+        12 -> "dependency_died"
+        13 -> "other"
+        14 -> "freezer"
+        15 -> "package_state_change"
+        16 -> "package_updated"
+        else -> "unknown_$reason"
+    }
+
     /** User master switch for background cloud work (default on). */
     fun setBackgroundEnabled(enabled: Boolean): Map<String, Any?> {
         policy.setBackgroundEnabled(enabled)
@@ -368,6 +438,7 @@ class LocalRuntimeBridge(context: Context) {
         }
         policy.setWork(workId, active, label)
         applyPolicy()
+        mainHandler.post { scheduleBackgroundUnload() }
         return getStatus() + mapOf("ok" to (foregroundServiceError == null || !active))
     }
 
@@ -398,24 +469,28 @@ class LocalRuntimeBridge(context: Context) {
 
     private fun onAppVisibilityChanged(visible: Boolean) {
         policy.setAppForeground(visible)
-        mainHandler.removeCallbacks(unloadForBackground)
-        val d = policy.decide()
-        if (!visible && d.unloadLocalModel) {
-            // Short debounce so a quick app switch does not drop the model.
-            mainHandler.postDelayed(unloadForBackground, BACKGROUND_UNLOAD_DELAY_MS)
-        } else if (visible && d.reloadLocalModel && localModelUnloadedForBackground) {
+        scheduleBackgroundUnload()
+        if (visible && policy.decide().reloadLocalModel && localModelUnloadedForBackground) {
             loadLocalModel {}
         }
         applyPolicy()
     }
 
+    /** (Re)start the idle countdown: a hidden app keeps an unused model for a few minutes. */
+    private fun scheduleBackgroundUnload(delayMs: Long = BACKGROUND_UNLOAD_DELAY_MS) {
+        mainHandler.removeCallbacks(unloadForBackground)
+        if (policy.decide().unloadLocalModel) mainHandler.postDelayed(unloadForBackground, delayMs)
+    }
+
     private fun requestModelUnload() {
-        if (policy.isAppForeground() || runtimeState != "running") return
+        if (!policy.decide().unloadLocalModel || runtimeState != "running") return
         controlExecutor.execute {
             val r = modelRpc(LocalRuntimeService.MSG_UNLOAD_LOCAL_MODEL)
             if (r["ok"] == true) {
                 localModelLoaded = false
                 localModelUnloadedForBackground = true
+            } else if (r["error_code"] == "generation_active") {
+                mainHandler.post { scheduleBackgroundUnload(BUSY_RETRY_DELAY_MS) }
             }
             emitStatus()
         }
@@ -428,6 +503,7 @@ class LocalRuntimeBridge(context: Context) {
             val intent = Intent(appContext, LocalRuntimeService::class.java)
                 .setAction(LocalRuntimeService.ACTION_ENTER_FOREGROUND)
                 .putExtra(LocalRuntimeService.EXTRA_NOTIFICATION_TEXT, d.notificationText)
+                .putExtra(LocalRuntimeService.EXTRA_KEEP_CPU_AWAKE, d.localReplyActive)
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     appContext.startForegroundService(intent)
@@ -455,7 +531,11 @@ class LocalRuntimeBridge(context: Context) {
     companion object {
         const val PYTHON_LAUNCHER = "libhermes_python.so"
         const val LOCAL_PROVIDER_ID = "ares-local"
-        const val BACKGROUND_UNLOAD_DELAY_MS = 3_000L
+        const val WORKER_PROCESS_SUFFIX = ":local_hermes"
+        const val BACKGROUND_UNLOAD_DELAY_MS = 180_000L
+        const val BUSY_RETRY_DELAY_MS = 30_000L
+        private const val PREF_TOOL_PROFILE = "tool_profile"
+        val TOOL_PROFILES = listOf("compact", "chat", "full")
     }
 
     fun startDownload(modelId: String?, callback: (Map<String, Any?>) -> Unit) {
@@ -591,6 +671,7 @@ class LocalRuntimeBridge(context: Context) {
                     putString(LocalRuntimeService.KEY_MODEL_ID, model.id)
                     putInt(LocalRuntimeService.KEY_N_CTX, preflight.recommendedContextLength)
                     putInt(LocalRuntimeService.KEY_N_THREADS, preflight.recommendedThreads)
+                    putString(LocalRuntimeService.KEY_TOOL_PROFILE, toolProfile())
                 }
                 val reply = sendWorkerRpc(
                     messenger = messenger,
@@ -703,14 +784,13 @@ class LocalRuntimeBridge(context: Context) {
 
     @Suppress("DEPRECATION")
     fun onTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-            level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE
-        ) {
+        if (BackgroundWorkPolicy.isCriticalTrim(level)) {
             if (runtimeState == "running" || runtimeState == "starting") {
                 when (policy.onCriticalTrim()) {
                     // Active cloud/cron work: never kill it; free only the local model.
                     BackgroundWorkPolicy.TrimAction.UNLOAD_MODEL_ONLY -> requestModelUnloadNow()
                     BackgroundWorkPolicy.TrimAction.STOP_RUNTIME -> stopRuntime {}
+                    BackgroundWorkPolicy.TrimAction.NONE -> Unit
                 }
             }
         }

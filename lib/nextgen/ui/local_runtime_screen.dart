@@ -13,6 +13,7 @@ import '../nextgen_l10n.dart';
 import '../theme/nextgen_theme.dart';
 import 'desktop_local_runtime_view.dart';
 import 'install_progress_bar.dart';
+import 'local_runtime_tuning_card.dart';
 import 'skate_game.dart';
 import 'widgets.dart';
 
@@ -438,6 +439,7 @@ class _NgLocalRuntimeScreenState extends State<NgLocalRuntimeScreen> {
                         ],
                       ),
                     ),
+                  LocalRuntimeTuningCard(running: status.running),
                   NgSectionLabel(ngL.ng_local_runtime_section),
                   NgCard(
                     child: Column(

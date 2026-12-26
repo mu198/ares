@@ -386,7 +386,7 @@ class LocalLlamaServerTests(unittest.TestCase):
 
     def test_overlapping_requests_rejected_with_409_and_context_overflow_with_400(self) -> None:
         backend = _FakeJniBackend(chunks=["a", "b", "c", "d"], step_delay_s=0.15, n_ctx=256)
-        srv = local_llama_server.LocalLlamaHttpServer(backend, model_id="qwen3-0.6b-q8_0")
+        srv = local_llama_server.LocalLlamaHttpServer(backend, model_id="qwen3-0.6b-q8_0", busy_wait_seconds=0.0)
         srv.start()
         try:
             base = f"http://127.0.0.1:{srv.port}"
