@@ -47,8 +47,8 @@ class GenerationSpeedLabel extends StatelessWidget {
             : average != null
             ? 'Average of the last few model calls as Hermes reports it: output tokens over API time, including prompt processing. Not a hardware decode benchmark.'
             : current != null
-            ? 'Actual cumulative native output tokens / local server generation elapsed time, including prompt processing. Not a hardware decode benchmark.'
-            : 'Last completed API response, not live inference speed. Includes prompt processing and network time.'}';
+            ? 'Writing speed of the on-device model so far, without the time for reading the prompt.'
+            : 'Last completed response. On-device models: writing speed only. Others: API time including prompt processing and network.'}';
     return Tooltip(
       message: description,
       child: Semantics(

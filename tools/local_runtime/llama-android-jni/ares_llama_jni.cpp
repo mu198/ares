@@ -36,6 +36,7 @@
 #include "gguf.h"
 #include "speculative.h"
 
+#include "../llama-shared/ares_cpu_pools.h"
 #include "../llama-shared/ares_prefix_cache.h"
 
 // llama.cpp recognises an MTP draft by its nextn.eh_proj tensor (Qwen's layout). Gemma 4's
@@ -285,6 +286,7 @@ struct EngineState {
     std::atomic<bool> generating{false};
     std::atomic<bool> cancel_requested{false};
     ActiveGeneration active;
+    AresCpuPools pools;
     AresPrefixCache cache;
     AresPrefillProgress prefill;
     llama_tokens stable_tokens;  // system prompt + tools of the last request
@@ -335,6 +337,7 @@ struct EngineState {
             llama_model_free(model);
             model = nullptr;
         }
+        pools.free_all();
         model_path.clear();
         draft_model_path.clear();
         spec_n_max = 0;
@@ -352,6 +355,7 @@ struct EngineState {
         obj["generating"] = generating.load(std::memory_order_acquire);
         obj["backend"] = "llama.cpp-cpu-neon-jni";
         obj["n_threads"] = n_threads;
+        obj["n_threads_batch"] = ctx != nullptr ? static_cast<int32_t>(llama_n_threads_batch(ctx)) : 0;
         obj["n_ctx"] = n_ctx;
         obj["n_batch"] = n_batch;
         obj["load_ms"] = load_ms;
@@ -529,7 +533,11 @@ Java_com_hermesagent_ares_localprobe_LlamaNative_nativeLoadModel(
         return string_to_jbytes(env, json_error(code, message));
     };
 
-    const bool want_spec = !draft_path.empty();
+    st.pools.plan = AresCpuPlan::detect();
+    // Gemma's draft head costs more than it saves there: about one draft in three is accepted, and
+    // the extra batch work brought a Tensor G4 from 12 down to 7 tokens/s.
+    const bool skip_draft = st.pools.plan.active() && !draft_path.empty() && ares_draft_is_assistant_mtp(draft_path);
+    const bool want_spec = !draft_path.empty() && !skip_draft;
     const int32_t draft_max = want_spec ? 2 : 0;
     common_speculative_type spec_kind = COMMON_SPECULATIVE_TYPE_NONE;
     if (want_spec) {
@@ -566,8 +574,8 @@ Java_com_hermesagent_ares_localprobe_LlamaNative_nativeLoadModel(
     cparams.n_rs_seq = static_cast<uint32_t>(draft_max);
     cparams.n_outputs_max = static_cast<uint32_t>(want_spec ? draft_max + 1 : 1);
     cparams.n_outputs_max_per_seq = cparams.n_outputs_max;
-    cparams.n_threads = safe_threads;
-    cparams.n_threads_batch = safe_threads;
+    cparams.n_threads = st.pools.plan.active() ? st.pools.plan.n_decode : safe_threads;
+    cparams.n_threads_batch = st.pools.plan.active() ? st.pools.plan.n_batch : safe_threads;
     cparams.offload_kqv = false;
     cparams.abort_callback = EngineState::abort_cb;
     cparams.abort_callback_data = &st;
@@ -576,9 +584,10 @@ Java_com_hermesagent_ares_localprobe_LlamaNative_nativeLoadModel(
     if (st.ctx == nullptr) {
         return fail_load("context_init_failed", "llama_init_from_model failed");
     }
+    st.pools.attach(st.ctx);
     st.n_ctx = static_cast<int32_t>(llama_n_ctx(st.ctx));
     st.n_batch = safe_batch;
-    st.n_threads = safe_threads;
+    st.n_threads = static_cast<int32_t>(cparams.n_threads);
 
     if (want_spec) {
         const auto rm_type = common_context_can_seq_rm(st.ctx);
@@ -632,8 +641,8 @@ Java_com_hermesagent_ares_localprobe_LlamaNative_nativeLoadModel(
         dcparams.n_outputs_max = static_cast<uint32_t>(
             spec_kind == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ? 1 : safe_batch);
         dcparams.n_outputs_max_per_seq = dcparams.n_outputs_max;
-        dcparams.n_threads = safe_threads;
-        dcparams.n_threads_batch = safe_threads;
+        dcparams.n_threads = cparams.n_threads;
+        dcparams.n_threads_batch = cparams.n_threads_batch;
         dcparams.offload_kqv = false;
         dcparams.ctx_other = st.ctx;
         dcparams.abort_callback = EngineState::abort_cb;
@@ -642,6 +651,7 @@ Java_com_hermesagent_ares_localprobe_LlamaNative_nativeLoadModel(
         if (st.ctx_dft == nullptr) {
             return fail_load("spec_draft_ctx_failed", "Could not create native draft context");
         }
+        st.pools.attach(st.ctx_dft);
         const auto draft_rm_type = common_context_can_seq_rm(st.ctx_dft);
         const bool draft_rollback_ok = draft_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
             (draft_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
@@ -870,6 +880,7 @@ Java_com_hermesagent_ares_localprobe_LlamaNative_nativeBeginGeneration(
                 return string_to_jbytes(env, json_error("sampler_init_failed", "common_sampler_init failed"));
             }
 
+            const AresCpuPools::Bound bound(st.pools.plan.batch);
             // Prefill prompt in chunks of n_batch, honoring cancel_requested between and inside batches.
             for (int32_t i = static_cast<int32_t>(n_keep), cur = 0; i < n_prompt; i += cur) {
                 if (st.cancel_requested.load(std::memory_order_acquire)) {
@@ -1074,6 +1085,8 @@ Java_com_hermesagent_ares_localprobe_LlamaNative_nativeNextDelta(JNIEnv * env, j
             }
         }
     }
+
+    const AresCpuPools::Bound bound(st.pools.plan.decode);
 
     auto refill_spec_tokens = [&]() -> std::string {
         if (st.spec == nullptr || !st.active.spec_ready_tokens.empty()) return "";
