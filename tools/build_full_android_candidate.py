@@ -51,8 +51,8 @@ def build_configuration(*, proof: bool, cache: Path, build_number: str | None = 
                PATH=os.environ['PATH'],
                GRADLE_USER_HOME=os.environ['GRADLE_USER_HOME'],
                ARES_LOCAL_RUNTIME_CACHE=str(cache.resolve()),
-               GRADLE_OPTS='-Dorg.gradle.daemon=false -Dorg.gradle.configuration-cache=false -Dorg.gradle.workers.max=2 -Dorg.gradle.parallel=false -Dorg.gradle.jvmargs=-Xmx2048m',
-               JAVA_TOOL_OPTIONS='-XX:ActiveProcessorCount=2', CMAKE_BUILD_PARALLEL_LEVEL='2', CI='true')
+               GRADLE_OPTS='-Dorg.gradle.daemon=false -Dorg.gradle.configuration-cache=false -Dorg.gradle.workers.max=8 -Dorg.gradle.parallel=true -Dorg.gradle.jvmargs=-Xmx12g',
+               JAVA_TOOL_OPTIONS='-XX:ActiveProcessorCount=8', CMAKE_BUILD_PARALLEL_LEVEL='8', CI='true')
     command = ['flutter', 'build', 'apk', '--debug' if proof else '--release', '--no-pub',
                '--target-platform', profile['target_platform']]
     if proof:
