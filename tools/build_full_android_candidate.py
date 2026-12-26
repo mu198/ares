@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 # The secured parent imports this file by path from outside the worktree.
@@ -27,7 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / 'tools/android_full_candidate_profile.json'
 
 
-def build_configuration(*, proof: bool, cache: Path, build_number: str | None = None):
+def build_configuration(*, proof: bool, cache: Path, build_number: str | None = None,
+                        build_name: str | None = None):
     profile = json.loads(PROFILE.read_text())
     if (profile.get('name') != 'full-private-candidate' or
             profile.get('target_platform') != 'android-arm64' or
@@ -41,13 +43,13 @@ def build_configuration(*, proof: bool, cache: Path, build_number: str | None = 
             raise ValueError(f'Environment/Dart flag mismatch: {name}')
     if not cache.is_dir():
         raise ValueError('Explicit existing verified runtime cache required')
-    env = {k: os.environ[k] for k in ('HOME', 'USER', 'LANG', 'TMPDIR') if k in os.environ}
-    java = '/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home'
-    sdk = str(Path.home() / 'Library/Android/sdk')
+    env = {k: os.environ[k] for k in ('HOME', 'USER', 'LANG', 'TMPDIR', 'PUB_CACHE') if k in os.environ}
+    java = os.environ['JAVA_HOME']
+    sdk = os.environ['ANDROID_HOME']
     env.update(profile['environment'])
     env.update(JAVA_HOME=java, ANDROID_HOME=sdk, ANDROID_SDK_ROOT=sdk,
-               PATH=f'{java}/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-               GRADLE_USER_HOME='/Volumes/Storage/Hermes/gradle-home',
+               PATH=os.environ['PATH'],
+               GRADLE_USER_HOME=os.environ['GRADLE_USER_HOME'],
                ARES_LOCAL_RUNTIME_CACHE=str(cache.resolve()),
                GRADLE_OPTS='-Dorg.gradle.daemon=false -Dorg.gradle.configuration-cache=false -Dorg.gradle.workers.max=2 -Dorg.gradle.parallel=false -Dorg.gradle.jvmargs=-Xmx2048m',
                JAVA_TOOL_OPTIONS='-XX:ActiveProcessorCount=2', CMAKE_BUILD_PARALLEL_LEVEL='2', CI='true')
@@ -60,6 +62,10 @@ def build_configuration(*, proof: bool, cache: Path, build_number: str | None = 
         if not build_number.isdecimal() or int(build_number) < 1:
             raise ValueError('Invalid build number')
         command.append(f'--build-number={build_number}')
+    if build_name:
+        if not re.fullmatch(r'[0-9A-Za-z.-]+', build_name):
+            raise ValueError('Invalid build name')
+        command.append(f'--build-name={build_name}')
     command += [f'--dart-define={key}={value}' for key, value in profile['dart_defines'].items()]
     verify_dependencies(ROOT)
     return env, command
@@ -70,12 +76,14 @@ def main():
     parser.add_argument('--proof-debug', action='store_true')
     parser.add_argument('--runtime-cache', required=True, type=Path)
     parser.add_argument('--build-number')
+    parser.add_argument('--build-name')
     args = parser.parse_args()
     if any((ROOT / path).exists() or (ROOT / path).is_symlink()
            for path in ('key.properties', 'android/key.properties')):
         raise SystemExit('Refusing inherited key.properties')
     prepare_dependencies(root=ROOT)
-    env, command = build_configuration(proof=args.proof_debug, cache=args.runtime_cache, build_number=args.build_number)
+    env, command = build_configuration(proof=args.proof_debug, cache=args.runtime_cache, build_number=args.build_number,
+                                       build_name=args.build_name)
     subprocess.run(command, cwd=ROOT, env=env, check=True)
     apk = ROOT / 'build/app/outputs/flutter-apk' / ('app-debug.apk' if args.proof_debug else 'app-release.apk')
     verification = ['python3', '-m', 'tools.verify_full_android_candidate', '--apk', str(apk)]

@@ -110,12 +110,21 @@ android {
            "versionCode ${flutter.versionCode} must be greater than " +
                "$minimumInstalledVersionCode to upgrade the accepted Hermes APK"
        }
-       applicationId = if (localRuntime && !githubUpgrade) "com.hermesagent.ares.localdebug" else "com.hermesagent.hermes_android"
+       applicationId = when {
+           localRuntime && !githubUpgrade -> "com.hermesagent.ares.localdebug"
+           // Private side-by-side fork build: never the upstream application id.
+           fullPrivateCandidate -> "com.hermesagent.hermes_android.gemma"
+           else -> "com.hermesagent.hermes_android"
+       }
        minSdk = if (parked) 33 else 24
        targetSdk = 36
        versionCode = if (parkedPlay) automotiveCodeOffset + flutter.versionCode else flutter.versionCode
        versionName = flutter.versionName
-       manifestPlaceholders["appLabel"] = if (localRuntime && !githubUpgrade) "Ares Local Test" else "Ares"
+       manifestPlaceholders["appLabel"] = when {
+           localRuntime && !githubUpgrade -> "Ares Local Test"
+           fullPrivateCandidate -> "Ares Gemma"
+           else -> "Ares"
+       }
        buildConfigField("boolean", "PLAY_BUILD", playBuild.toString())
        buildConfigField("boolean", "PARKED_AUTOMOTIVE", parked.toString())
        buildConfigField("boolean", "LOCAL_RUNTIME_ENABLED", localRuntime.toString())

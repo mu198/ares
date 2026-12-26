@@ -18,6 +18,6 @@
     "ARES_PLAY_BUILD": "false",
     "ARES_PARKED_AUTOMOTIVE": "false"
   },
-  "candidate_package": "com.hermesagent.hermes_android",
+  "candidate_package": "com.hermesagent.hermes_android.gemma",
   "proof_package": "com.hermesagent.ares.localdebug"
 }

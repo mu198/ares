@@ -159,7 +159,7 @@ def verify(apk: Path, *, proof=False, root=ROOT):
         for name,data in elfs.items(): elf(data)
         report['verified_elf_count']=len(elfs)
     badging=subprocess.check_output([str(buildtools/'aapt'),'dump','badging',str(apk)],text=True)
-    expected='com.hermesagent.ares.localdebug' if proof else 'com.hermesagent.hermes_android'
+    expected='com.hermesagent.ares.localdebug' if proof else 'com.hermesagent.hermes_android.gemma'
     if not re.search("package: name='"+re.escape(expected)+"'",badging): raise ValueError('Wrong application id')
     if "native-code: 'arm64-v8a'" not in badging: raise ValueError('Wrong packaged ABI')
     manifest=subprocess.check_output([str(buildtools/'aapt'),'dump','xmltree',str(apk),'AndroidManifest.xml'],text=True)
