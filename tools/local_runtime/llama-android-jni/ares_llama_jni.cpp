@@ -389,8 +389,9 @@ struct EngineState {
         inputs.use_jinja = true;
         inputs.add_generation_prompt = true;
         inputs.enable_thinking = enable_thinking;
-        inputs.reasoning_format =
-            enable_thinking ? COMMON_REASONING_FORMAT_DEEPSEEK : COMMON_REASONING_FORMAT_NONE;
+        // Also with thinking off: some templates still emit an empty thought block, which
+        // must not reach the visible reply.
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
         return common_chat_templates_apply(templates.get(), inputs);
     }
 };
