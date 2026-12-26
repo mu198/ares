@@ -415,6 +415,20 @@ def _running_reply_locked() -> dict[str, Any]:
     }
 
 
+def _ensure_loaded_for_request(timeout: float = 90.0) -> bool:
+    """A request met an unloaded model. Reload it, except while the app is hidden: there the
+    reload belongs to the app becoming visible again, so only wait for it."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with _RUNTIME_LOCK:
+            if _RUNTIME_STATE.get("server") is None:
+                return False
+            if not _RUNTIME_STATE.get("unloaded_for_background"):
+                return bool(_ensure_local_model_loaded_locked().get("ok"))
+        time.sleep(0.5)
+    return False
+
+
 def _ensure_local_model_loaded_locked() -> dict[str, Any]:
     """Load/register Qwen on demand without interrupting the Hermes dashboard."""
     if _RUNTIME_STATE.get("server") is None:
@@ -460,6 +474,7 @@ def _ensure_local_model_loaded_locked() -> dict[str, Any]:
                 max_tokens_cap=512,
                 min_output_reserve=64,
                 default_enable_thinking=False,
+                ensure_loaded=_ensure_loaded_for_request,
             )
             llama_port = llama_srv.start()
             created_llama = True
@@ -477,7 +492,14 @@ def _ensure_local_model_loaded_locked() -> dict[str, Any]:
                 workspace=home / "workspace",
                 bundled_plugins_root=Path(str(_RUNTIME_STATE["source_dir"])) / "ares_plugins",
                 local_model_available=True,
+                tool_profile=str(_RUNTIME_STATE.get("tool_profile") or "compact"),
+                supports_tools=bool(_RUNTIME_STATE.get("supports_tools")),
             )
+            from ares_local_runtime import local_engine
+
+            started_srv = llama_srv
+            local_engine.set_engine(f"http://127.0.0.1:{llama_port}/v1", int(info.get("n_ctx", _RUNTIME_STATE["n_ctx"])),
+                                    lambda: dict(started_srv.last_generation_stats))
         _RUNTIME_STATE.update(
             {
                 "backend": backend,
@@ -517,6 +539,7 @@ def start_local_hermes(
     tmp_dir: str = "",
     draft_model_path: str = "",
     supports_tools: bool = False,
+    tool_profile: str = "compact",
 ) -> str:
     """Boot private on-device Hermes (network enabled) + embedded llama.cpp JNI on loopback.
 
@@ -545,7 +568,12 @@ def start_local_hermes(
         try:
             ensure_hermes_source_on_path(source_dir)
 
+            from ares_local_runtime import local_engine
+
+            tool_profile = local_engine.normalize_tool_profile(tool_profile)
             safe_ctx = max(2048, min(int(n_ctx), 65536))
+            safe_ctx = local_engine.context_for_profile(safe_ctx, tool_profile, supports_tools=supports_tools)
+            os.environ["ARES_LLAMA_STATE_DIR"] = local_engine.prepare_state_dir(Path(home_dir).parent / "llama-state")
             safe_threads = max(1, min(int(n_threads), 4))
 
             model_info: dict[str, Any] = {"loaded": False, "n_ctx": safe_ctx, "n_threads": safe_threads}
@@ -576,6 +604,7 @@ def start_local_hermes(
                     max_tokens_cap=512,
                     min_output_reserve=64,
                     default_enable_thinking=False,
+                    ensure_loaded=_ensure_loaded_for_request,
                 )
                 llama_port = llama_srv.start()
 
@@ -610,6 +639,7 @@ def start_local_hermes(
                 workspace=workspace,
                 bundled_plugins_root=None if sys.platform == "ios" else Path(source_dir) / "ares_plugins",
                 local_model_available=llama_srv is not None,
+                tool_profile=tool_profile,
             )
 
             if sys.platform == "ios":
@@ -624,6 +654,12 @@ def start_local_hermes(
             # settles in finally; the parent-owned Hermes fork is not modified.
             clear_side_agent_work()
             install_side_agent_tracking()
+            local_engine.set_engine(
+                local_base_url,
+                int(model_info.get("n_ctx", safe_ctx)),
+                (lambda: dict(llama_srv.last_generation_stats)) if llama_srv is not None else None,
+            )
+            local_engine.install_engine_hooks()
 
             # Always rotate the session token per start so prior clients are revoked.
             web_server._SESSION_TOKEN = hermes_token
@@ -720,6 +756,8 @@ def start_local_hermes(
                     "model_id": model_id,
                     "model_path": model_path,
                     "home_dir": str(home),
+                    "tool_profile": tool_profile,
+                    "supports_tools": bool(supports_tools),
                     "source_dir": source_dir,
                     "draft_model_path": draft_model_path,
                     "n_ctx": int(model_info.get("n_ctx", safe_ctx)),
@@ -825,6 +863,11 @@ def unload_local_model(reason: str = "background") -> str:
         backend = _RUNTIME_STATE.get("backend")
         if backend is None:
             return json.dumps({"ok": True, "was_loaded": False, "reason": reason, "pid": os.getpid()})
+        llama_srv = _RUNTIME_STATE.get("llama_srv")
+        if llama_srv is not None and llama_srv.active_requests > 0:
+            # Never cut a reply off: the caller asks again when the reply is finished.
+            return json.dumps({"ok": False, "error_code": "generation_active", "reason": reason, "pid": os.getpid()})
+        _RUNTIME_STATE["unloaded_for_background"] = reason == "background"
         try:
             was_loaded = bool(backend.model_info().get("loaded"))
         except Exception:
@@ -850,6 +893,7 @@ def unload_local_model(reason: str = "background") -> str:
 def ensure_local_model_loaded(model_path: str = "") -> str:
     """Load the pinned local model on demand. No-op if already loaded."""
     with _RUNTIME_LOCK:
+        _RUNTIME_STATE["unloaded_for_background"] = False
         if model_path and not _RUNTIME_STATE.get("model_path"):
             _RUNTIME_STATE["model_path"] = model_path
         return json.dumps(_ensure_local_model_loaded_locked())
@@ -866,8 +910,13 @@ def get_runtime_status() -> str:
     with _RUNTIME_LOCK:
         server = _RUNTIME_STATE.get("server")
         backend = _RUNTIME_STATE.get("backend")
+        llama_srv = _RUNTIME_STATE.get("llama_srv")
+        busy = llama_srv is not None and llama_srv.active_requests > 0
         try:
-            model_info = backend.model_info() if backend is not None else {"loaded": False}
+            if busy:  # the engine holds its lock while it works: answer from what is known
+                model_info = {"loaded": True}
+            else:
+                model_info = backend.model_info() if backend is not None else {"loaded": False}
         except Exception:
             model_info = {"loaded": False}
         running = server is not None
@@ -893,5 +942,8 @@ def get_runtime_status() -> str:
             "python_cli_error": str(_ENV_STATE.get("python_cli_error", "")),
             "python_cli_selftest": _ENV_STATE.get("python_cli_selftest"),
             "mem_kb": read_proc_memory_kb(),
+            "generating": busy,
+            "tool_profile": str(_RUNTIME_STATE.get("tool_profile") or ""),
+            "last_generation": dict(llama_srv.last_generation_stats) if llama_srv is not None else {},
         }
     )

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdarg>
@@ -44,6 +45,8 @@
 #include "sampling.h"
 #include "gguf.h"
 #include "speculative.h"
+
+#include "../../llama-shared/ares_prefix_cache.h"
 
 // llama.cpp recognises an MTP draft by its nextn.eh_proj tensor (Qwen's layout). Gemma 4's
 // draft head is a model of its own ("gemma4-assistant") with nextn layers and no such tensor,
@@ -283,6 +286,7 @@ struct ActiveGeneration {
     // match control markers by id and never match them in plain text.
     common_chat_input raw_generated;
     std::set<llama_token> preserved_tokens;
+    std::string visible_text;  // parsed reply text already handed out
     std::deque<llama_token> spec_ready_tokens;
     llama_tokens spec_prompt_anchor;
     llama_tokens spec_draft;
@@ -309,6 +313,7 @@ struct ActiveGeneration {
         chat_params.reset();
         raw_generated = common_chat_input();
         preserved_tokens.clear();
+        visible_text.clear();
         spec_ready_tokens.clear();
         spec_prompt_anchor.clear();
         spec_draft.clear();
@@ -349,6 +354,9 @@ struct EngineState {
     std::atomic<bool> generating{false};
     std::atomic<bool> cancel_requested{false};
     ActiveGeneration active;
+    AresPrefixCache cache;
+    AresPrefillProgress prefill;
+    llama_tokens stable_tokens;  // system prompt + tools of the last request
 
     static bool abort_cb(void * data) {
         auto * self = static_cast<EngineState *>(data);
@@ -370,6 +378,9 @@ struct EngineState {
             gen_done_cv.wait(lk, [this]() { return !generating.load(std::memory_order_acquire); });
         }
         active.reset();
+        cache.reset_all();
+        prefill.reset();
+        stable_tokens.clear();
         templates.reset();
         batch = common_batch();
         if (spec != nullptr) {
@@ -441,6 +452,54 @@ struct EngineState {
             obj["system_info"] = std::string(llama_print_system_info());
         }
         return obj;
+    }
+
+    // Length of the prompt part that does not depend on the conversation (system prompt + tools).
+    size_t stable_prefix_locked(const std::string & messages_json, bool enable_thinking, const llama_tokens & prompt) {
+        if (!stable_tokens.empty() &&
+            AresPrefixCache::common_len(stable_tokens, prompt) == stable_tokens.size()) {
+            return stable_tokens.size();
+        }
+        stable_tokens.clear();
+        try {
+            common_json parsed = common_json::parse(messages_json);
+            const common_json messages = parsed.is_object() ? parsed.at("messages") : parsed;
+            llama_tokens rendered[2];
+            for (int k = 0; k < 2; ++k) {
+                common_json head = common_json::array();
+                for (size_t i = 0; i < messages.size() && messages[i].value("role", std::string()) == "system"; ++i) {
+                    head.push_back(messages[i]);
+                }
+                if (head.empty()) {
+                    return 0;
+                }
+                common_json user = common_json::object();
+                user["role"] = "user";
+                user["content"] = k == 0 ? "A" : "7";
+                head.push_back(user);
+                common_json request = parsed.is_object() ? parsed : common_json::object();
+                request["messages"] = head;
+                rendered[k] = common_tokenize(llama_model_get_vocab(model),
+                    apply_template_locked(request.dump_safe(), enable_thinking).prompt.str(), true, true);
+            }
+            size_t n = AresPrefixCache::common_len(rendered[0], rendered[1]);
+            n = std::min(n, AresPrefixCache::common_len(rendered[0], prompt));
+            stable_tokens.assign(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(n));
+        } catch (const std::exception & exc) {
+            LOGW("stable prefix unavailable: %s", exc.what());
+        }
+        return stable_tokens.size();
+    }
+
+    // After a speculative run the memory holds the accepted tokens plus rejected drafts.
+    void sync_cache_locked() {
+        if (spec == nullptr || active.prompt_tokens <= 0 || active.cur_pos <= 0) {
+            return;
+        }
+        const size_t n = std::min<size_t>(static_cast<size_t>(active.cur_pos), active.spec_prompt_anchor.size());
+        cache.tokens.assign(active.spec_prompt_anchor.begin(),
+            active.spec_prompt_anchor.begin() + static_cast<std::ptrdiff_t>(n));
+        cache.recover(ctx, ctx_dft);
     }
 
     common_chat_params apply_template_locked(
@@ -694,6 +753,9 @@ ARES_LLAMA_API char * ares_llama_load_model(
         }
     }
 
+    st.cache.attach(st.model, std::string(ARES_PREFIX_STATE_VERSION) + "|" + path + "|" + draft_path + "|" +
+        std::to_string(llama_model_size(st.model)) + "|" + std::to_string(llama_model_n_params(st.model)) + "|" +
+        std::to_string(st.n_ctx) + "|" + std::to_string(st.n_batch));
     st.batch = common_batch(st.ctx);
     const auto t1 = std::chrono::steady_clock::now();
     st.load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
@@ -840,11 +902,23 @@ ARES_LLAMA_API char * ares_llama_begin_generation(
 
             const int32_t effective_max = std::min<int32_t>(req_max, n_ctx - n_prompt);
 
-            // Reset KV cache cleanly for this completion request.
-            llama_memory_clear(llama_get_memory(st.ctx), true);
-            if (st.ctx_dft != nullptr) {
-                llama_memory_clear(llama_get_memory(st.ctx_dft), true);
+            // Keep the evaluated prefix this prompt shares with the previous one (or the stored one).
+            const size_t n_stable = st.stable_prefix_locked(messages_json, enable_thinking, prompt_tokens);
+            const size_t n_keep = st.cache.prepare(st.ctx, st.ctx_dft, prompt_tokens);
+            st.prefill.begin(n_prompt, static_cast<int32_t>(n_keep));
+            size_t n_turn = 0;  // conversation end, before the generation prompt
+            {
+                const auto gen = common_tokenize(vocab, chat_params.generation_prompt, false, true);
+                if (!gen.empty() && gen.size() < prompt_tokens.size() &&
+                    std::equal(gen.begin(), gen.end(), prompt_tokens.end() - static_cast<std::ptrdiff_t>(gen.size()))) {
+                    n_turn = prompt_tokens.size() - gen.size();
+                }
             }
+            auto fail_prefill = [&st, &release_generation_claim]() {
+                st.cache.recover(st.ctx, st.ctx_dft);
+                st.prefill.reset();
+                release_generation_claim();
+            };
             if (st.spec != nullptr && st.spec_kind == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
                 std::vector<uint8_t> zeros(static_cast<size_t>(st.mtp_n_embd_out) * sizeof(float), 0);
                 common_speculative_set_state(st.spec, 0, zeros);
@@ -856,16 +930,33 @@ ARES_LLAMA_API char * ares_llama_begin_generation(
             sparams.top_p = top_p;
             sparams.seed = (seed < 0) ? LLAMA_DEFAULT_SEED : static_cast<uint32_t>(seed);
 
-            st.active.sampler = common_sampler_init(st.model, sparams);
+            // Constrain tool calls to the template's grammar (as common_chat_session does): small
+            // models otherwise misplace an argument and the parser drops the whole call.
+            if (!chat_params.grammar.empty()) {
+                common_params_sampling constrained = sparams;
+                try {
+                    constrained.grammar = { COMMON_GRAMMAR_TYPE_TOOL_CALLS, chat_params.grammar };
+                    constrained.grammar_lazy = chat_params.grammar_lazy;
+                    constrained.generation_prompt = chat_params.generation_prompt;
+                    common_sampling_add_preserved_tokens(constrained, vocab, chat_params.preserved_tokens);
+                    common_sampling_add_grammar_triggers(constrained, vocab, chat_params.grammar_triggers);
+                    st.active.sampler = common_sampler_init(st.model, constrained);
+                } catch (const std::exception & exc) {
+                    LOGW("tool grammar unavailable: %s", exc.what());
+                }
+            }
+            if (st.active.sampler == nullptr) {
+                st.active.sampler = common_sampler_init(st.model, sparams);
+            }
             if (st.active.sampler == nullptr) {
                 release_generation_claim();
                 return string_to_c(json_error("sampler_init_failed", "common_sampler_init failed"));
             }
 
             // Prefill prompt in chunks of n_batch, honoring cancel_requested between and inside batches.
-            for (int32_t i = 0; i < n_prompt; i += n_batch) {
+            for (int32_t i = static_cast<int32_t>(n_keep), cur = 0; i < n_prompt; i += cur) {
                 if (st.cancel_requested.load(std::memory_order_acquire)) {
-                    release_generation_claim();
+                    fail_prefill();
                     common_json obj = common_json::object();
                     obj["ok"] = false;
                     obj["error_code"] = "cancelled";
@@ -874,7 +965,13 @@ ARES_LLAMA_API char * ares_llama_begin_generation(
                     obj["n_ctx"] = n_ctx;
                     return string_to_c(obj.dump_safe());
                 }
-                const int32_t cur = std::min<int32_t>(n_prompt - i, n_batch);
+                cur = std::min<int32_t>(n_prompt - i, n_batch);
+                // End batches exactly where a later request may have to resume.
+                for (const size_t mark : { n_stable, n_turn }) {
+                    if (mark > static_cast<size_t>(i) && mark < static_cast<size_t>(i + cur)) {
+                        cur = static_cast<int32_t>(mark) - i;
+                    }
+                }
                 st.batch.clear();
                 for (int32_t j = 0; j < cur; ++j) {
                     const bool want_logits = (i + j == n_prompt - 1);
@@ -883,7 +980,7 @@ ARES_LLAMA_API char * ares_llama_begin_generation(
                 const int rc = llama_process(st.ctx, LLAMA_PROCESS_TYPE_DECODE, st.batch.get());
                 if (rc != 0) {
                     const bool was_cancelled = st.cancel_requested.load(std::memory_order_acquire);
-                    release_generation_claim();
+                    fail_prefill();
                     if (was_cancelled) {
                         common_json obj = common_json::object();
                         obj["ok"] = false;
@@ -897,7 +994,7 @@ ARES_LLAMA_API char * ares_llama_begin_generation(
                 }
                 if (st.spec != nullptr && !common_speculative_process(st.spec, st.batch)) {
                     const bool was_cancelled = st.cancel_requested.load(std::memory_order_acquire);
-                    release_generation_claim();
+                    fail_prefill();
                     if (was_cancelled) {
                         common_json obj = common_json::object();
                         obj["ok"] = false;
@@ -907,7 +1004,16 @@ ARES_LLAMA_API char * ares_llama_begin_generation(
                     }
                     return string_to_c(json_error("spec_prefill_failed", "Native draft prefill failed"));
                 }
+                st.cache.tokens.insert(st.cache.tokens.end(), prompt_tokens.begin() + i, prompt_tokens.begin() + i + cur);
+                st.prefill.done.store(i + cur);
+                if (st.cache.tokens.size() == n_stable) {
+                    st.cache.checkpoint(st.ctx, st.ctx_dft, true);
+                    st.cache.save_disk(st.ctx, st.ctx_dft);
+                } else if (st.cache.tokens.size() == n_turn) {
+                    st.cache.checkpoint(st.ctx, st.ctx_dft, false);
+                }
             }
+            st.prefill.reset();
 
             if (st.spec != nullptr) {
                 common_speculative_begin(st.spec, 0, prompt_tokens);
@@ -936,6 +1042,7 @@ ARES_LLAMA_API char * ares_llama_begin_generation(
             ok["output_reserve"] = reserve;
             ok["effective_max_tokens"] = effective_max;
             ok["prefill_ms"] = prefill_ms;
+            ok["cached_tokens"] = static_cast<int32_t>(n_keep);
             ok["rendered_prompt_chars"] = static_cast<int32_t>(rendered_prompt.size());
             ok["supports_enable_thinking"] = supports_thinking;
             ok["enable_thinking"] = enable_thinking;
@@ -983,14 +1090,25 @@ ARES_LLAMA_API char * ares_llama_next_delta(void) {
         obj["speculative_enabled"] = st.spec != nullptr;
         obj["spec_drafted_tokens"] = st.active.spec_drafted_tokens;
         obj["spec_accepted_tokens"] = st.active.spec_accepted_tokens;
-        if (done && st.active.chat_params != nullptr) {
+        // Parse as we go: the visible reply can stream while tool-call markup never leaks into it.
+        if (st.active.chat_params != nullptr && (done || !text.empty())) {
             try {
                 const auto & applied = *st.active.chat_params;
                 common_chat_parser_params parser_params(applied);
                 parser_params.generation_prompt = common_chat_input_tokenize(
                     llama_model_get_vocab(st.model), applied.generation_prompt);
                 const auto parsed = common_chat_peg_parse(
-                    applied.parser, st.active.raw_generated, false, parser_params);
+                    applied.parser, st.active.raw_generated, !done, parser_params);
+                // Hold back trailing partial UTF-8 until the character is complete.
+                const std::string visible = parsed.content.substr(0, valid_utf8_prefix_len(parsed.content, done));
+                if (visible.size() > st.active.visible_text.size() &&
+                    visible.compare(0, st.active.visible_text.size(), st.active.visible_text) == 0) {
+                    obj["content_delta"] = sanitize_utf8(visible.substr(st.active.visible_text.size()));
+                    st.active.visible_text = visible;
+                }
+                if (!done) {
+                    return obj.dump_safe();
+                }
                 obj["parsed_content"] = sanitize_utf8(parsed.content);
                 obj["reasoning_content"] = sanitize_utf8(parsed.reasoning_content);
                 common_json calls = common_json::array();
@@ -1033,6 +1151,16 @@ ARES_LLAMA_API char * ares_llama_next_delta(void) {
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(st.model);
+
+    // An empty reply helps nobody: small models like to end the turn right after a tool result.
+    if (st.active.completion_tokens == 0 && st.active.spec_last_tok == LLAMA_TOKEN_NULL) {
+        float * logits = llama_get_logits_ith(st.ctx, -1);
+        for (llama_token t = 0; logits != nullptr && t < llama_vocab_n_tokens(vocab); ++t) {
+            if (llama_vocab_is_eog(vocab, t)) {
+                logits[t] = -INFINITY;
+            }
+        }
+    }
 
     auto refill_spec_tokens = [&]() -> std::string {
         if (st.spec == nullptr || !st.active.spec_ready_tokens.empty()) return "";
@@ -1168,6 +1296,7 @@ ARES_LLAMA_API char * ares_llama_next_delta(void) {
             st.batch.add(tok, st.active.cur_pos, 0, true);
             const int rc = llama_process(st.ctx, LLAMA_PROCESS_TYPE_DECODE, st.batch.get());
             if (rc != 0) {
+                st.cache.recover(st.ctx, st.ctx_dft);
                 st.active.finished = true;
                 const bool was_cancelled = st.cancel_requested.load(std::memory_order_acquire);
                 std::string tail = std::move(st.active.pending_utf8);
@@ -1177,6 +1306,7 @@ ARES_LLAMA_API char * ares_llama_next_delta(void) {
                 }
                 return string_to_c(json_error("decode_failed", "llama_process failed during decode with code " + std::to_string(rc)));
             }
+            st.cache.tokens.push_back(tok);
             st.active.cur_pos += 1;
         }
 
@@ -1233,6 +1363,7 @@ ARES_LLAMA_API char * ares_llama_end_generation(void) {
     auto & st = engine();
     {
         std::lock_guard<std::mutex> lk(st.lifecycle_mu);
+        if (st.ctx != nullptr) st.sync_cache_locked();
         st.active.reset();
         st.cancel_requested.store(false, std::memory_order_release);
     }
@@ -1243,6 +1374,10 @@ ARES_LLAMA_API char * ares_llama_end_generation(void) {
     obj["ok"] = true;
     return string_to_c(obj.dump_safe());
     ARES_GUARD_END
+}
+
+ARES_LLAMA_API char * ares_llama_prefill_progress(void) {
+    return string_to_c(engine().prefill.json());  // atomics only: never waits for the engine
 }
 
 ARES_LLAMA_API void ares_llama_cancel(void) {

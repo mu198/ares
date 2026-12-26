@@ -5,6 +5,7 @@ _ares_llama_format_chat
 _ares_llama_begin_generation
 _ares_llama_next_delta
 _ares_llama_end_generation
+_ares_llama_prefill_progress
 _ares_llama_cancel
 _ares_llama_unload
 _ares_llama_free

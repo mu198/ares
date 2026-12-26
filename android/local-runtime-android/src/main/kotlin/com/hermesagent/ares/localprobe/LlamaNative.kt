@@ -64,6 +64,9 @@ object LlamaNative {
     private external fun nativeEndGeneration(): ByteArray
 
     @JvmStatic
+    private external fun nativePrefillProgress(): ByteArray
+
+    @JvmStatic
     private external fun nativeCancel()
 
     @JvmStatic
@@ -148,6 +151,13 @@ object LlamaNative {
     fun endGeneration(): String {
         ensureLibraryLoaded()
         return String(nativeEndGeneration(), Charsets.UTF_8)
+    }
+
+    /** Prompt-reading progress; lock-free, callable while [beginGeneration] runs on another thread. */
+    @JvmStatic
+    fun prefillProgress(): String {
+        ensureLibraryLoaded()
+        return String(nativePrefillProgress(), Charsets.UTF_8)
     }
 
     @JvmStatic

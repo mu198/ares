@@ -66,6 +66,9 @@ ARES_LLAMA_API char * ares_llama_next_delta(void);
 
 ARES_LLAMA_API char * ares_llama_end_generation(void);
 
+/* {"total","cache","processed","time_ms"}; total == 0 while no prompt is being read. Never blocks. */
+ARES_LLAMA_API char * ares_llama_prefill_progress(void);
+
 ARES_LLAMA_API void ares_llama_cancel(void);
 
 ARES_LLAMA_API char * ares_llama_unload(void);

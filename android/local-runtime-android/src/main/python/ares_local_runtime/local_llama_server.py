@@ -118,6 +118,9 @@ class JniLlamaBackend:
     def end_generation(self) -> dict[str, Any]:
         return json.loads(str(self._native.endGeneration()))
 
+    def prefill_progress(self) -> dict[str, Any]:
+        return json.loads(str(self._native.prefillProgress()))
+
     def cancel(self) -> None:
         self._native.cancel()
 
@@ -239,6 +242,8 @@ class LocalLlamaHttpServer:
         max_tokens_cap: int = 512,
         min_output_reserve: int = 64,
         default_enable_thinking: bool = False,
+        ensure_loaded: Any = None,
+        busy_wait_seconds: float = 900.0,
     ) -> None:
         self.backend = backend
         self.model_id = model_id
@@ -247,6 +252,10 @@ class LocalLlamaHttpServer:
         self.max_tokens_cap = max_tokens_cap
         self.min_output_reserve = min_output_reserve
         self.default_enable_thinking = default_enable_thinking
+        # Called when a request meets an unloaded model; True once it is loaded again.
+        self.ensure_loaded = ensure_loaded
+        self.busy_wait_seconds = busy_wait_seconds
+        self._active_requests = 0
 
         self._httpd: _ThreadingLoopbackHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -258,6 +267,16 @@ class LocalLlamaHttpServer:
     @property
     def port(self) -> int:
         return self._port
+
+    @property
+    def active_requests(self) -> int:
+        """Generations in progress, prompt reading included. Never waits for the engine."""
+        with self._stats_lock:
+            return self._active_requests
+
+    def _track(self, delta: int) -> None:
+        with self._stats_lock:
+            self._active_requests += delta
 
     def _next_completion_id(self) -> str:
         with self._stats_lock:
@@ -445,16 +464,108 @@ class LocalLlamaHttpServer:
                         "tool_choice": body.get("tool_choice", "auto"),
                         "parallel_tool_calls": bool(body.get("parallel_tool_calls", False)),
                     }
-                begin = owner.backend.begin_generation(
-                    json.dumps(template_input, ensure_ascii=False),
-                    max_tokens=max_tokens,
-                    output_reserve=output_reserve,
-                    temperature=temperature,
-                    top_p=top_p,
-                    enable_thinking=enable_thinking,
-                    seed=seed,
-                    stops_json=json.dumps(stops, ensure_ascii=False),
-                )
+                begin_args = json.dumps(template_input, ensure_ascii=False)
+                begin_kwargs = {
+                    "max_tokens": max_tokens,
+                    "output_reserve": output_reserve,
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "enable_thinking": enable_thinking,
+                    "seed": seed,
+                    "stops_json": json.dumps(stops, ensure_ascii=False),
+                }
+                cid = owner._next_completion_id()
+                created = int(time.time())
+                model_name = requested_model
+                owner._track(1)
+                try:
+                    begin = self._begin(begin_args, begin_kwargs, stream=stream, cid=cid,
+                                        created=created, model=model_name)
+                    self._answer(begin, stream=stream, cid=cid, created=created, model_name=model_name,
+                                 tools_enabled=tools_enabled, measurement_start=measurement_start)
+                finally:
+                    owner._track(-1)
+
+            def _begin(self, begin_args: str, begin_kwargs: dict[str, Any], *, stream: bool, cid: str,
+                       created: int, model: str) -> dict[str, Any]:
+                """Read the prompt on a worker thread; report progress to a streaming client."""
+                self._stream_open = False
+                box: dict[str, Any] = {}
+
+                def work() -> None:
+                    deadline = time.monotonic() + owner.busy_wait_seconds
+                    reloaded = False
+                    while True:
+                        try:
+                            reply = owner.backend.begin_generation(begin_args, **begin_kwargs)
+                        except Exception as exc:
+                            reply = {"ok": False, "error_code": "engine_error", "error": f"{type(exc).__name__}: {exc}"}
+                        code = None if reply.get("ok") else str(reply.get("error_code") or "")
+                        if code == "busy" and time.monotonic() < deadline and not box.get("gone"):
+                            time.sleep(0.2)  # queue behind the running generation
+                            continue
+                        if code == "not_loaded" and not reloaded and owner.ensure_loaded is not None:
+                            reloaded = True
+                            if owner.ensure_loaded():
+                                continue
+                        box["reply"] = reply
+                        return
+
+                thread = threading.Thread(target=work, name="ares-llama-prefill", daemon=True)
+                thread.start()
+                progress_fn = getattr(owner.backend, "prefill_progress", None)
+                last_sent, last_done = 0.0, -1
+                while True:
+                    thread.join(timeout=0.25)
+                    if not thread.is_alive():
+                        break
+                    if self._client_disconnected():
+                        box["gone"] = True
+                        owner.backend.cancel()
+                        thread.join()
+                        if box["reply"].get("ok"):
+                            owner.backend.end_generation()
+                        return {"ok": False, "error_code": "cancelled", "error": "client disconnected"}
+                    if not stream or progress_fn is None:
+                        continue
+                    now = time.monotonic()
+                    try:
+                        progress = progress_fn()
+                    except Exception:
+                        continue
+                    done = int(progress.get("processed", 0)) if int(progress.get("total", 0)) > 0 else 0
+                    if now - last_sent < (0.9 if done != last_done else 5.0):
+                        continue
+                    last_sent, last_done = now, done
+                    self._open_stream()
+                    self._sse({
+                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        "prompt_progress": {k: int(progress.get(k, 0)) for k in ("total", "cache", "processed", "time_ms")},
+                    })
+                return box["reply"]
+
+            def _open_stream(self) -> None:
+                if self._stream_open:
+                    return
+                self._stream_open = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+            def _sse(self, obj: dict[str, Any]) -> bool:
+                try:
+                    self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    return True
+                except OSError:
+                    owner.backend.cancel()
+                    return False
+
+            def _answer(self, begin: dict[str, Any], *, stream: bool, cid: str, created: int, model_name: str,
+                        tools_enabled: bool, measurement_start: float) -> None:
                 if not begin.get("ok"):
                     code = str(begin.get("error_code") or "engine_error")
                     if code == "busy":
@@ -465,6 +576,10 @@ class LocalLlamaHttpServer:
                         status = 503
                     else:
                         status = 500
+                    if self._stream_open:  # too late for a status code: end the stream with the error
+                        self._sse({"error": {"message": str(begin.get("error") or code), "type": "server_error",
+                                             "code": code}})
+                        return
                     self._send_json(
                         status,
                         {
@@ -480,10 +595,8 @@ class LocalLlamaHttpServer:
                     )
                     return
 
-                cid = owner._next_completion_id()
-                created = int(time.time())
-                model_name = requested_model
                 prompt_tokens = int(begin.get("prompt_tokens", 0))
+                cached_tokens = int(begin.get("cached_tokens", 0) or 0)
                 prefill_ms = int(begin.get("prefill_ms", 0))
                 completion_tokens = 0
                 decode_ms = 0
@@ -495,21 +608,10 @@ class LocalLlamaHttpServer:
 
                 try:
                     if stream:
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-
-                        def _emit_sse(obj: dict[str, Any]) -> bool:
-                            frame = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
-                            try:
-                                self.wfile.write(frame)
-                                self.wfile.flush()
-                                return True
-                            except OSError:
-                                owner.backend.cancel()
-                                return False
+                        self._open_stream()
+                        _emit_sse = self._sse
+                        # Writing speed: the clock starts once the prompt is read.
+                        measurement_start = time.monotonic()
 
                         if not _emit_sse(
                             {
@@ -523,6 +625,7 @@ class LocalLlamaHttpServer:
                             return
 
                         observation_sequence = 0
+                        streamed_content = ""
                         while True:
                             if self._client_disconnected():
                                 owner.backend.cancel()
@@ -534,7 +637,9 @@ class LocalLlamaHttpServer:
                             if text:
                                 generated_pieces.append(text)
                             if tools_enabled:
-                                text = ""  # never leak tool markup as assistant content
+                                # never leak tool markup: only text the engine parsed as the reply
+                                text = str(step.get("content_delta") or "")
+                                streamed_content += text
                             completion_tokens = int(step.get("completion_tokens", completion_tokens))
                             observation_sequence += 1
                             numeric_tokens = step.get("completion_tokens")
@@ -570,6 +675,8 @@ class LocalLlamaHttpServer:
                                     )
                                     if response_tool_calls:
                                         finish_reason = "tool_calls"
+                                    if streamed_content:
+                                        response_content = ""  # already sent piece by piece
                                     _emit_sse({
                                         "id": cid,
                                         "object": "chat.completion.chunk",
@@ -675,6 +782,8 @@ class LocalLlamaHttpServer:
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": completion_tokens,
                             "prefill_ms": prefill_ms,
+                            "cached_tokens": cached_tokens,
+                            "prefill_tok_s": round((prompt_tokens - cached_tokens) / (prefill_ms / 1000.0), 2) if prefill_ms > 0 else 0.0,
                             "decode_ms": decode_ms,
                             "total_ms": total_ms,
                             "decode_tok_s": round(tok_s, 2),

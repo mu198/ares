@@ -53,6 +53,7 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
         ),
         "ares_llama_next_delta": (c_void_p, []),
         "ares_llama_end_generation": (c_void_p, []),
+        "ares_llama_prefill_progress": (c_void_p, []),
         "ares_llama_cancel": (None, []),
         "ares_llama_unload": (c_void_p, []),
         "ares_llama_free": (None, [c_void_p]),
@@ -168,6 +169,9 @@ class CtypesLlamaBackend:
 
     def end_generation(self) -> dict[str, Any]:
         return self._take(self.lib.ares_llama_end_generation())
+
+    def prefill_progress(self) -> dict[str, Any]:
+        return self._take(self.lib.ares_llama_prefill_progress())
 
     def cancel(self) -> None:
         self.lib.ares_llama_cancel()

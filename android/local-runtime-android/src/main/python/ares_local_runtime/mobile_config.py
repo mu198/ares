@@ -292,7 +292,8 @@ def install_bundled_plugins(home: Path | str, bundled_root: Path | str | None) -
 def write_runtime_config(home: Path | str, *, local_base_url: str, local_api_key: str, model_id: str,
                          context_length: int, workspace: Path | str, supports_tools: bool = False,
                          bundled_plugins_root: Path | str | None = None,
-                         local_model_available: bool = True) -> dict[str, Any]:
+                         local_model_available: bool = True,
+                         tool_profile: str | None = None) -> dict[str, Any]:
     """Create ``$HERMES_HOME/config.yaml`` on first run, else merge only the managed keys.
 
     Plugins shipped in the runtime source (``bundled_plugins_root``, the archive's ``ares_plugins``)
@@ -332,6 +333,14 @@ def write_runtime_config(home: Path | str, *, local_base_url: str, local_api_key
                                      workspace=str(workspace), supports_tools=supports_tools,
                                      map_factory=CommentedMap,
                                      enable_plugins=bundled, local_model_available=local_model_available)
+    if tool_profile is not None:
+        from ares_local_runtime import local_engine
+
+        local_default = local_model_available and info["default_provider"] == MANAGED_PROVIDER_KEY
+        info["tool_profile"] = local_engine.apply_tool_profile(
+            home, cfg, tool_profile, local_default=local_default and supports_tools, map_factory=CommentedMap)
+        if local_default:
+            local_engine.apply_local_defaults(cfg, map_factory=CommentedMap)
     buf = StringIO()
     y.dump(cfg, buf)
     _atomic_write_private(path, buf.getvalue())
